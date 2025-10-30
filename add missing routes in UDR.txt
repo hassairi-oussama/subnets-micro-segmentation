@@ -1,0 +1,66 @@
+0-run power shell as administrator
+if not installed,
+1-Install Az Module: Open PowerShell and install the Azure PowerShell module by running the command: Install-Module -Name Az -Repository PSGallery -Force.  (only one time)
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+2-type:  Connect-AzAccount
+
+choose the subscription  manually
+
+
+
+$resourceGroup  = "rg-testspoke-qc-001"
+$vnetName       = "Vnet-testspoke-qc-001"
+$firewallIP     = "172.3.4.2"
+
+
+# Get VNet and its subnets
+$vnet = Get-AzVirtualNetwork -Name $vnetName -ResourceGroupName $resourceGroup
+$subnets = $vnet.Subnets
+#display subents
+$subnets | Select-Object Name, AddressPrefix, @{Name="RouteTable";Expression={ if ($_.RouteTable) { $_.RouteTable.Id.Split('/')[-1] } else { "None" } }}
+
+#####################################################################################################################
+# Collect only the route tables that are attached to this VNet's subnets
+$routeTables = @()
+foreach ($subnet in $subnets) {
+    if ($subnet.RouteTable -ne $null) {
+        $rt = Get-AzRouteTable -ResourceGroupName $resourceGroup -Name $subnet.RouteTable.Id.Split('/')[-1]
+        if ($rt -notin $routeTables) {
+            $routeTables += $rt
+        }
+    }
+}
+Write-Output "`n--- Route Tables linked to VNet $vnetName ---"
+$routeTables | Select-Object Name, Location, @{Name="RoutesCount";Expression={$_.Routes.Count}} | Format-Table -AutoSize
+
+#########################################################################################################################
+
+foreach ($rt in $routeTables) {
+    Write-Output "`n----Processing Route Table: $($rt.Name)"
+
+    foreach ($subnet in $subnets) {
+        # Skip if this route table is the one attached to the subnet itself
+        if ($subnet.RouteTable -and ($subnet.RouteTable.Id.Split('/')[-1] -eq $rt.Name)) {
+            Write-Output "  Skipping self-route for $($subnet.Name)"
+            continue
+        }
+
+        $routeName   = "To-" + $subnet.Name
+        $addressPref = $subnet.AddressPrefix[0]
+
+        $existing = $rt.Routes | Where-Object { $_.AddressPrefix -eq $addressPref }
+        if (-not $existing) {
+            Write-Output " +++ Adding missing route $routeName for $addressPref `n"
+            Add-AzRouteConfig -Name $routeName `
+                              -AddressPrefix $addressPref `
+                              -NextHopType VirtualAppliance `
+                              -NextHopIpAddress $firewallIP `
+                              -RouteTable $rt
+        }
+    }
+
+    Set-AzRouteTable -RouteTable $rt
+}
+
+
